@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QA 대화 콘솔</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 5h9a4 4 0 0 1 4 4v1h3v9h-9a4 4 0 0 1-4-4v-1H4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m8.2 9.6 1.6 1.6 3-3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <h1>QA 대화 콘솔</h1>
+  </div>
+  <label class="game">게임
+    <select id="game"></select>
+  </label>
+  <ol class="flow" id="flow" aria-label="진행 단계">
+    <li data-step="input"><b>입력</b><span id="flow-input">0개</span></li>
+    <li data-step="build"><b>KB 빌드</b><span id="flow-build">없음</span></li>
+    <li data-step="chat"><b>대화</b><span id="flow-chat">시작 전</span></li>
+    <li data-step="play"><b>게임</b><span id="flow-play">꺼짐</span></li>
+    <li data-step="test"><b>테스트</b><span id="flow-test">0개</span></li>
+  </ol>
+  <div class="who"><span id="cost" title="이 대화에 쓴 모델 요금 (목록 가격으로 계산)"></span><span id="user"></span></div>
+</header>
+
+<main class="panes">
+  <!-- 입력 -->
+  <section class="pane inputs" aria-labelledby="h-inputs">
+    <div class="pane-head">
+      <h2 id="h-inputs">입력</h2>
+      <span class="sub" id="inputs-sub"></span>
+    </div>
+    <div class="add-row">
+      <button type="button" class="btn" id="add-file">파일·이미지</button>
+      <button type="button" class="btn" id="add-text">설명 글</button>
+      <button type="button" class="btn" id="add-figma">Figma 링크</button>
+      <input type="file" id="file" hidden multiple accept=".pdf,.md,.txt,.csv,.docx,.xlsx,.html,image/png,image/jpeg,image/webp,image/gif">
+    </div>
+    <form class="add-form" id="form-text" hidden>
+      <input name="title" placeholder="제목 (예: 일시 정지 규칙 메모)" required maxlength="120">
+      <textarea name="text" rows="6" placeholder="기획 내용이나 QA가 아는 규칙을 그대로 적습니다." required></textarea>
+      <div class="form-actions"><button type="button" class="btn ghost" data-cancel>닫기</button><button class="btn primary">입력으로 넣기</button></div>
+    </form>
+    <form class="add-form" id="form-figma" hidden>
+      <input name="title" placeholder="제목 (예: 상점 개편 기획)" required maxlength="120">
+      <input name="link" placeholder="https://www.figma.com/design/…" required>
+      <p class="hint">링크만 적어 둡니다. 읽기 전용 토큰을 연결하기 전에는 빌드에 들어가지 않습니다.</p>
+      <div class="form-actions"><button type="button" class="btn ghost" data-cancel>닫기</button><button class="btn primary">링크 적어 두기</button></div>
+    </form>
+    <div class="drop" id="drop">
+      <ul class="sources" id="sources"></ul>
+      <p class="empty" id="sources-empty" hidden>아직 입력이 없습니다. 기획서 파일이나 화면 이미지를 여기에 끌어다 놓거나, 설명 글을 적어 넣으세요.</p>
+    </div>
+    <div class="build">
+      <div class="build-bar">
+        <button type="button" class="btn primary wide" id="build">KB 다시 빌드</button>
+      </div>
+      <p class="dirty" id="dirty" hidden></p>
+      <div class="build-report" id="build-report"></div>
+    </div>
+  </section>
+
+  <!-- 대화 -->
+  <section class="pane chat" aria-labelledby="h-chat">
+    <div class="pane-head">
+      <h2 id="h-chat">대화</h2>
+      <span class="sub" id="chat-sub"></span>
+      <button type="button" class="btn ghost small" id="new-chat">새 대화</button>
+    </div>
+    <div class="log" id="log" aria-live="polite"></div>
+    <div class="starters" id="starters"></div>
+    <form class="composer" id="composer">
+      <div class="attached" id="attached"></div>
+      <textarea id="msg" rows="2" placeholder="지식에 대해 묻거나, 게임에 지시하거나, 테스트로 저장하자고 말해 보세요."></textarea>
+      <div class="composer-actions">
+        <button type="button" class="btn ghost small" id="attach" title="이 대화에만 보여 줄 이미지 (입력으로 저장되지 않습니다)">이미지 붙이기</button>
+        <button type="button" class="btn ghost small toggle" id="with-screen" aria-pressed="true" hidden title="보내는 순간의 게임 화면을 말과 함께 보냅니다">게임 화면 함께 보내기</button>
+        <input type="file" id="attach-file" hidden accept="image/png,image/jpeg,image/webp">
+        <span class="status" id="status"></span>
+        <button type="button" class="btn ghost small" id="stop" hidden>멈추기</button>
+        <button class="btn primary" id="send">보내기</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- 지식 · 테스트 · 게임 -->
+  <section class="pane side" aria-label="지식, 테스트, 게임">
+    <div class="tabs" role="tablist">
+      <button role="tab" data-tab="onto" aria-selected="true">온톨로지 <i id="n-onto"></i></button>
+      <button role="tab" data-tab="tests" aria-selected="false">테스트 <i id="n-tests"></i></button>
+      <button role="tab" data-tab="game" aria-selected="false">게임 <i id="n-game"></i></button>
+    </div>
+
+    <div class="tab-body" id="tab-onto">
+      <div class="onto-bar">
+        <div class="counts" id="counts"></div>
+        <div class="seg" role="group" aria-label="보기">
+          <button type="button" data-view="map" aria-pressed="true">지도</button>
+          <button type="button" data-view="list" aria-pressed="false">목록</button>
+        </div>
+      </div>
+      <div class="legend" id="legend">
+        <span><i class="dot ok"></i>승인된 테스트 있음</span>
+        <span><i class="dot warn"></i>초안만 있음</span>
+        <span><i class="dot none"></i>테스트 없음</span>
+        <span><i class="dot off"></i>빌드에서 제외</span>
+      </div>
+      <div class="map-wrap" id="map-wrap"><svg id="map" role="img" aria-label="입력에서 테스트까지의 연결"></svg></div>
+      <div class="onto-list" id="onto-list" hidden></div>
+      <div class="detail" id="detail" hidden></div>
+    </div>
+
+    <div class="tab-body" id="tab-tests" hidden></div>
+
+    <div class="tab-body" id="tab-game" hidden>
+      <div class="game-head">
+        <div><span class="pill" id="game-state">꺼짐</span><span class="sub" id="game-sub"></span></div>
+        <div class="game-actions">
+          <button type="button" class="btn primary" id="game-start">게임 올리기</button>
+          <button type="button" class="btn" id="game-stop" hidden>끄기</button>
+        </div>
+      </div>
+      <figure class="screen" id="screen"><div class="screen-empty" id="screen-empty"></div><img id="screen-img" alt="게임 화면" hidden><figcaption id="screen-cap"></figcaption></figure>
+      <div class="screen-actions" id="screen-actions" hidden>
+        <button type="button" class="btn small" id="screen-ask">이 화면으로 테스트 후보 뽑기</button>
+        <button type="button" class="btn small" id="dcv-open" title="Amazon DCV로 게임 화면을 열어 마우스와 키보드로 직접 조작합니다">직접 조작 (DCV)</button>
+      </div>
+      <p class="dcv-note" id="dcv-note" hidden></p>
+      <h3>보낸 지시</h3>
+      <ol class="plays" id="plays"></ol>
+    </div>
+  </section>
+</main>
+
+<dialog id="ask">
+  <form method="dialog">
+    <h3 id="ask-title"></h3>
+    <p id="ask-body"></p>
+    <div class="form-actions"><button value="no" class="btn ghost">취소</button><button value="yes" class="btn primary" id="ask-yes">확인</button></div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

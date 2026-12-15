@@ -1,0 +1,410 @@
+[
+  {
+    "name": "search_knowledge",
+    "description": "QA 지식(시나리오, 지식 노트, 화면, 결함, 검토 기록)을 키워드와 벡터를 섞어 검색한다. 비슷한 시나리오가 이미 있는지, 이 화면이 이미 아는 화면인지 확인할 때 쓴다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자. 예: supertuxkart"
+        },
+        "query": {
+          "type": "string",
+          "description": "찾을 내용을 자연어로"
+        },
+        "types": {
+          "type": "array",
+          "description": "종류로 좁힌다: scenario, note, screen, defect, review",
+          "items": {
+            "type": "string"
+          }
+        },
+        "statuses": {
+          "type": "array",
+          "description": "상태로 좁힌다: draft(초안), approved(승인), needs_recheck(재검증 필요), retired(폐기)",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limit": {
+          "type": "integer",
+          "description": "결과 수. 기본 8"
+        }
+      },
+      "required": [
+        "game",
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "graph_query",
+    "description": "화면, 이동, 시나리오, 지식 노트, 결함이 어떻게 이어져 있는지 묻는다. op: neighbors(node에 이어진 것), path(node 화면에서 target 화면까지의 조작 순서), notes_for(node 화면이나 기능에 연결된 지식 노트), coverage_gaps(시나리오가 없는 화면과 이동), defect_hotspots(결함이 몰린 곳).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "op": {
+          "type": "string",
+          "description": "neighbors(노드의 연결), path(화면 사이 경로), notes_for(화면의 지식 노트), coverage_gaps(시나리오가 없는 화면과 이동), rule_gaps(시나리오가 없는 규칙), defect_hotspots(결함이 몰린 곳)"
+        },
+        "node": {
+          "type": "string",
+          "description": "노드 id. 예: screen:title, scenario:TC-03, feature:story-skip"
+        },
+        "target": {
+          "type": "string",
+          "description": "path에서 도착 화면의 노드 id"
+        }
+      },
+      "required": [
+        "game",
+        "op"
+      ]
+    }
+  },
+  {
+    "name": "get_item",
+    "description": "등록부의 항목 하나를 전부 읽는다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "type": {
+          "type": "string",
+          "description": "scenario, note, screen, transition, run, defect, review, feature(기능), rule(규칙), entity(게임 요소), term(용어), source(입력), build(빌드 기록) 중 하나"
+        },
+        "id": {
+          "type": "string",
+          "description": "항목 id"
+        }
+      },
+      "required": [
+        "game",
+        "type",
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "list_items",
+    "description": "등록부에서 한 종류의 항목 목록을 본다. 제목과 상태만 나온다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "type": {
+          "type": "string",
+          "description": "scenario, note, screen, transition, run, defect, review, feature(기능), rule(규칙), entity(게임 요소), term(용어), source(입력), build(빌드 기록) 중 하나"
+        },
+        "status": {
+          "type": "string",
+          "description": "draft, approved, needs_recheck, retired 중 하나"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "최대 개수. 기본 50"
+        }
+      },
+      "required": [
+        "game",
+        "type"
+      ]
+    }
+  },
+  {
+    "name": "register_draft",
+    "description": "시나리오, 지식 노트, 화면, 이동을 초안으로 등록한다. 에이전트가 등록한 것은 항상 초안이고 사람이 검토해야 승인된다. 비슷한 기존 항목이 있으면 결과의 similar_existing에 나온다. scenario의 item: title, area, precondition, steps[{action, expected, basis(observed|inferred|doc), evidence}], passes_through[screen:..], verifies[feature:..], derived_from. note의 item: text, applies_to[screen:..], origin_run. screen의 item: id(영문 소문자와 하이픈), name, description, elements[]. transition의 item: from, to, action. 시나리오의 verifies에는 검증하는 규칙(rule:<id>)이나 기능(feature:<id>)을 적는다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "type": {
+          "type": "string",
+          "description": "scenario, note, screen, transition 중 하나"
+        },
+        "item": {
+          "type": "object",
+          "description": "등록할 내용. 종류별 필드는 도구 설명을 따른다."
+        },
+        "agent": {
+          "type": "string",
+          "description": "등록하는 에이전트의 이름"
+        },
+        "origin": {
+          "type": "string",
+          "description": "들어온 길: explore(탐색에서 생성), request(요청해서 생성), written(사람이 쓴 글을 정리), demo(시연), curate(실행 결과에서 정리)"
+        }
+      },
+      "required": [
+        "game",
+        "type",
+        "item"
+      ]
+    }
+  },
+  {
+    "name": "request_run",
+    "description": "시나리오를 QA 노드에서 실행하도록 작업 큐에 넣는다. 초안은 purpose를 trial로 줘야 한다. 노드를 켜지는 않는다. QA 세션이 켜져 있을 때 실행된다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "scenario_ids": {
+          "type": "array",
+          "description": "실행할 시나리오 id 목록",
+          "items": {
+            "type": "string"
+          }
+        },
+        "purpose": {
+          "type": "string",
+          "description": "trial(초안 시험 실행) 또는 regression(승인된 시나리오 실행)"
+        }
+      },
+      "required": [
+        "game",
+        "scenario_ids"
+      ]
+    }
+  },
+  {
+    "name": "get_evidence",
+    "description": "실행 한 건의 결과를 읽는다. 판정, 스텝별로 화면에서 본 내용, 스크린샷 위치가 나온다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "실행 id"
+        }
+      },
+      "required": [
+        "game",
+        "run_id"
+      ]
+    }
+  },
+  {
+    "name": "list_sources",
+    "description": "KB의 입력 목록. 입력마다 종류(text, file, image, figma), 켜짐 여부, 버전, 뽑기 상태가 있다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        }
+      },
+      "required": [
+        "game"
+      ]
+    }
+  },
+  {
+    "name": "add_source",
+    "description": "대화에 적힌 글을 입력으로 등록한다. 파일과 이미지는 담당자가 화면에서 올린다. KB에 반영하려면 build_kb를 부른다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "title": {
+          "type": "string",
+          "description": "입력의 제목"
+        },
+        "text": {
+          "type": "string",
+          "description": "입력으로 넣을 글 전체"
+        }
+      },
+      "required": [
+        "game",
+        "title",
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "set_source",
+    "description": "입력을 켜거나 끈다. 끄면 다음 빌드에서 그 입력에서만 온 항목이 제외된다. 원본은 지워지지 않는다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "source_id": {
+          "type": "string",
+          "description": "입력 id (src-...)"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "켜면 true, 끄면 false"
+        }
+      },
+      "required": [
+        "game",
+        "source_id",
+        "enabled"
+      ]
+    }
+  },
+  {
+    "name": "build_kb",
+    "description": "KB 빌드를 시작한다. 바뀐 입력만 다시 읽고, 켜진 입력의 결과를 합쳐 등록부에 초안으로 쓴다. 바로 돌아오므로 build_report로 결과를 확인한다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        }
+      },
+      "required": [
+        "game"
+      ]
+    }
+  },
+  {
+    "name": "build_report",
+    "description": "빌드 기록을 읽는다. build_id가 없으면 가장 최근 빌드. state가 running이면 아직 도는 중이다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "build_id": {
+          "type": "string",
+          "description": "빌드 id (b-0001). 생략하면 최근 것"
+        },
+        "wait_seconds": {
+          "type": "integer",
+          "description": "끝날 때까지 기다릴 시간(초). 25 이하"
+        }
+      },
+      "required": [
+        "game"
+      ]
+    }
+  },
+  {
+    "name": "start_play",
+    "description": "QA 노드(Windows)를 켜고 게임을 실행한다. 몇 분 걸리고 켜져 있는 동안 요금이 든다. play_status로 준비를 확인한다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        }
+      },
+      "required": [
+        "game"
+      ]
+    }
+  },
+  {
+    "name": "play_status",
+    "description": "켜 둔 게임의 상태. off(꺼짐), starting(켜는 중), live(지시 가능), stopping, done.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        }
+      },
+      "required": [
+        "game"
+      ]
+    }
+  },
+  {
+    "name": "play",
+    "description": "켜 둔 게임에 지시 하나를 보낸다. 실행 에이전트가 지금 화면에서 조작하고 본 것을 돌려준다. state가 running이면 play_result로 다시 확인한다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "instruction": {
+          "type": "string",
+          "description": "한 번에 한 가지 조작. 무엇을 누르고 무엇을 확인할지 구체적으로"
+        }
+      },
+      "required": [
+        "game",
+        "instruction"
+      ]
+    }
+  },
+  {
+    "name": "play_result",
+    "description": "지시의 결과를 다시 읽는다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "play가 돌려준 run_id"
+        },
+        "wait_seconds": {
+          "type": "integer",
+          "description": "기다릴 시간(초). 25 이하"
+        }
+      },
+      "required": [
+        "game",
+        "run_id"
+      ]
+    }
+  },
+  {
+    "name": "stop_play",
+    "description": "게임을 끄고 노드를 중지하게 한다.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": {
+          "type": "string",
+          "description": "게임 식별자"
+        }
+      },
+      "required": [
+        "game"
+      ]
+    }
+  }
+]

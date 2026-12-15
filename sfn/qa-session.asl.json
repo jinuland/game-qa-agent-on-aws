@@ -1,0 +1,481 @@
+{
+  "Comment": "QA 세션: 노드를 켜고, 환경을 맞추고, (필요하면 사람을 기다리고,) 작업 큐를 비우고, 결과를 등록부에 반영하고, 노드를 끈다. 입력: {session_id, game, manual_gate, keep_running, curate}",
+  "StartAt": "StartNode",
+  "TimeoutSeconds": 14400,
+  "States": {
+    "StartNode": {
+      "Comment": "1. 기동",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:startInstances",
+      "Parameters": {
+        "InstanceIds": [
+          "<QA_NODE_INSTANCE_ID>"
+        ]
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Ec2.Ec2Exception"
+          ],
+          "IntervalSeconds": 20,
+          "MaxAttempts": 6,
+          "BackoffRate": 1.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "StopOnError?"
+        }
+      ],
+      "Next": "WaitBoot"
+    },
+    "WaitBoot": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "CheckSsm"
+    },
+    "CheckSsm": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:describeInstanceInformation",
+      "Parameters": {
+        "Filters": [
+          {
+            "Key": "InstanceIds",
+            "Values": [
+              "<QA_NODE_INSTANCE_ID>"
+            ]
+          }
+        ]
+      },
+      "ResultSelector": {
+        "list.$": "$.InstanceInformationList[*].PingStatus"
+      },
+      "ResultPath": "$.ssm",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "StopOnError?"
+        }
+      ],
+      "Next": "Online?"
+    },
+    "Online?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.ssm.list[0]",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.ssm.list[0]",
+              "StringEquals": "Online"
+            }
+          ],
+          "Next": "Prepare"
+        }
+      ],
+      "Default": "WaitBoot"
+    },
+    "Prepare": {
+      "Comment": "2. 환경 세팅: 에이전트 코드를 내려받고, 화면 세션을 기다리고, 해상도를 맞춘다",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
+      "Parameters": {
+        "DocumentName": "AWS-RunPowerShellScript",
+        "InstanceIds": [
+          "<QA_NODE_INSTANCE_ID>"
+        ],
+        "Comment": "qa-session prepare",
+        "TimeoutSeconds": 900,
+        "Parameters": {
+          "executionTimeout": [
+            "900"
+          ],
+          "commands.$": "States.Array('& C:/qa-test/sync.ps1 -Mode down', States.Format('& C:/qa-test/agent/session.ps1 -SessionId {} -Phase prepare', $.session_id), 'exit $LASTEXITCODE')"
+        }
+      },
+      "ResultSelector": {
+        "CommandId.$": "$.Command.CommandId"
+      },
+      "ResultPath": "$.cmd",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "StopOnError?"
+        }
+      ],
+      "Next": "WaitPrepare"
+    },
+    "WaitPrepare": {
+      "Type": "Wait",
+      "Seconds": 15,
+      "Next": "PollPrepare"
+    },
+    "PollPrepare": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:getCommandInvocation",
+      "Parameters": {
+        "CommandId.$": "$.cmd.CommandId",
+        "InstanceId": "<QA_NODE_INSTANCE_ID>"
+      },
+      "ResultSelector": {
+        "Status.$": "$.Status",
+        "Output.$": "$.StandardOutputContent"
+      },
+      "ResultPath": "$.poll",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Ssm.InvocationDoesNotExistException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 6,
+          "BackoffRate": 1.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "StopOnError?"
+        }
+      ],
+      "Next": "Prepared?"
+    },
+    "Prepared?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Or": [
+            {
+              "Variable": "$.poll.Status",
+              "StringEquals": "Pending"
+            },
+            {
+              "Variable": "$.poll.Status",
+              "StringEquals": "InProgress"
+            },
+            {
+              "Variable": "$.poll.Status",
+              "StringEquals": "Delayed"
+            }
+          ],
+          "Next": "WaitPrepare"
+        },
+        {
+          "And": [
+            {
+              "Variable": "$.poll.Status",
+              "StringEquals": "Success"
+            },
+            {
+              "Variable": "$.manual_gate",
+              "BooleanEquals": true
+            }
+          ],
+          "Next": "HoldForHuman"
+        },
+        {
+          "Variable": "$.poll.Status",
+          "StringEquals": "Success",
+          "Next": "RunQueue"
+        }
+      ],
+      "Default": "Ingest"
+    },
+    "HoldForHuman": {
+      "Comment": "3, 5. 사람 차례: 로그인이나 수동 QA. 담당자가 resume_session을 부를 때까지 기다린다",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "qa-kb-ops",
+        "Payload": {
+          "action": "hold_session",
+          "game.$": "$.game",
+          "session_id.$": "$.session_id",
+          "task_token.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSeconds": 7200,
+      "ResultPath": "$.human",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "Ingest"
+        }
+      ],
+      "Next": "AfterHuman?"
+    },
+    "AfterHuman?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.human.then",
+          "StringEquals": "run",
+          "Next": "RunQueue"
+        }
+      ],
+      "Default": "Ingest"
+    },
+    "RunQueue": {
+      "Comment": "4. 자동 QA: 로그인된 화면 세션에서 세션 실행기가 작업 큐를 비운다",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:sendCommand",
+      "Parameters": {
+        "DocumentName": "AWS-RunPowerShellScript",
+        "InstanceIds": [
+          "<QA_NODE_INSTANCE_ID>"
+        ],
+        "Comment": "qa-session run",
+        "TimeoutSeconds": 900,
+        "Parameters": {
+          "executionTimeout": [
+            "7200"
+          ],
+          "commands.$": "States.Array(States.Format('& C:/qa-test/agent/session.ps1 -SessionId {} -Phase run', $.session_id), 'exit $LASTEXITCODE')"
+        }
+      },
+      "ResultSelector": {
+        "CommandId.$": "$.Command.CommandId"
+      },
+      "ResultPath": "$.cmd",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "StopOnError?"
+        }
+      ],
+      "Next": "WaitRun"
+    },
+    "WaitRun": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "PollRun"
+    },
+    "PollRun": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ssm:getCommandInvocation",
+      "Parameters": {
+        "CommandId.$": "$.cmd.CommandId",
+        "InstanceId": "<QA_NODE_INSTANCE_ID>"
+      },
+      "ResultSelector": {
+        "Status.$": "$.Status",
+        "Output.$": "$.StandardOutputContent"
+      },
+      "ResultPath": "$.poll",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Ssm.InvocationDoesNotExistException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 6,
+          "BackoffRate": 1.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "StopOnError?"
+        }
+      ],
+      "Next": "RunDone?"
+    },
+    "RunDone?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Or": [
+            {
+              "Variable": "$.poll.Status",
+              "StringEquals": "Pending"
+            },
+            {
+              "Variable": "$.poll.Status",
+              "StringEquals": "InProgress"
+            },
+            {
+              "Variable": "$.poll.Status",
+              "StringEquals": "Delayed"
+            }
+          ],
+          "Next": "WaitRun"
+        }
+      ],
+      "Default": "Ingest"
+    },
+    "Ingest": {
+      "Comment": "6. 노드가 S3에 올린 판정과 스크린샷 위치를 등록부에 반영한다",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "qa-kb-ops",
+        "Payload": {
+          "action": "ingest_session",
+          "game.$": "$.game",
+          "session_id.$": "$.session_id",
+          "output.$": "$.poll.Output",
+          "command_status.$": "$.poll.Status",
+          "keep_running.$": "$.keep_running"
+        }
+      },
+      "ResultSelector": {
+        "stop_node.$": "$.Payload.stop_node",
+        "run_count.$": "$.Payload.run_count",
+        "runs.$": "$.Payload.runs",
+        "remote_sessions.$": "$.Payload.remote_sessions"
+      },
+      "ResultPath": "$.ingest",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.TooManyRequestsException",
+            "Lambda.ServiceException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "StopOnError?"
+        }
+      ],
+      "Next": "StopNode?"
+    },
+    "StopNode?": {
+      "Comment": "10. 큐가 비었고 접속한 사람이 없으면 끈다",
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.ingest.stop_node",
+          "BooleanEquals": true,
+          "Next": "StopNode"
+        }
+      ],
+      "Default": "KeptRunning"
+    },
+    "StopNode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:stopInstances",
+      "Parameters": {
+        "InstanceIds": [
+          "<QA_NODE_INSTANCE_ID>"
+        ]
+      },
+      "ResultPath": null,
+      "Next": "Curate?"
+    },
+    "KeptRunning": {
+      "Type": "Pass",
+      "Comment": "사람이 접속해 있거나 keep_running이라 노드를 켜 둔다. 시간당 요금이 계속 나간다",
+      "Next": "Curate?"
+    },
+    "Curate?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.curate",
+              "BooleanEquals": true
+            },
+            {
+              "Variable": "$.ingest.run_count",
+              "NumericGreaterThan": 0
+            }
+          ],
+          "Next": "Curate"
+        }
+      ],
+      "Default": "Done"
+    },
+    "Curate": {
+      "Comment": "7. 노드를 끈 뒤, 탐색과 정리 에이전트(AgentCore Runtime)가 실행 결과에서 화면, 이동, 지식 노트 후보를 초안으로 등록한다",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "qa-kb-ops",
+        "Payload": {
+          "action": "curate_session",
+          "game.$": "$.game",
+          "session_id.$": "$.session_id"
+        }
+      },
+      "ResultSelector": {
+        "curated.$": "$.Payload.curated"
+      },
+      "ResultPath": "$.curation",
+      "TimeoutSeconds": 900,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.curation_error",
+          "Next": "Done"
+        }
+      ],
+      "Next": "Done"
+    },
+    "Done": {
+      "Type": "Succeed"
+    },
+    "StopOnError?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.keep_running",
+          "BooleanEquals": true,
+          "Next": "Failed"
+        }
+      ],
+      "Default": "StopOnError"
+    },
+    "StopOnError": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ec2:stopInstances",
+      "Parameters": {
+        "InstanceIds": [
+          "<QA_NODE_INSTANCE_ID>"
+        ]
+      },
+      "ResultPath": null,
+      "Next": "Failed"
+    },
+    "Failed": {
+      "Type": "Fail",
+      "Error": "QASessionFailed",
+      "Cause": "세션이 끝까지 가지 못했습니다. 실행 기록의 error를 보세요."
+    }
+  }
+}
