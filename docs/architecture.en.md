@@ -92,7 +92,7 @@ The live frame is the same image that is attached to chat, so the engineer and t
 
 ## Toward production
 
-- Move the resources into a deployment template (AWS CDK, for example) and bake the node into an AMI.
+- Bake the software inside the node (driver, Python, game, DCV, helper files) into an AMI. Today `deploy/template.yaml` creates the instance only, and the software is installed by hand.
 - Replace the console with a web front end behind your sign-in, and record approvers from the sign-in identity.
 - Add nodes and assign a node per session.
 - Manage DCV access with per-person permissions and session records.

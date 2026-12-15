@@ -9,7 +9,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ec2:startInstances",
       "Parameters": {
         "InstanceIds": [
-          "<QA_NODE_INSTANCE_ID>"
+          "${NodeInstanceId}"
         ]
       },
       "ResultPath": null,
@@ -47,7 +47,7 @@
           {
             "Key": "InstanceIds",
             "Values": [
-              "<QA_NODE_INSTANCE_ID>"
+              "${NodeInstanceId}"
             ]
           }
         ]
@@ -93,7 +93,7 @@
       "Parameters": {
         "DocumentName": "AWS-RunPowerShellScript",
         "InstanceIds": [
-          "<QA_NODE_INSTANCE_ID>"
+          "${NodeInstanceId}"
         ],
         "Comment": "qa-session prepare",
         "TimeoutSeconds": 900,
@@ -129,7 +129,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:getCommandInvocation",
       "Parameters": {
         "CommandId.$": "$.cmd.CommandId",
-        "InstanceId": "<QA_NODE_INSTANCE_ID>"
+        "InstanceId": "${NodeInstanceId}"
       },
       "ResultSelector": {
         "Status.$": "$.Status",
@@ -203,7 +203,7 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
       "Parameters": {
-        "FunctionName": "qa-kb-ops",
+        "FunctionName": "${OpsFunctionName}",
         "Payload": {
           "action": "hold_session",
           "game.$": "$.game",
@@ -242,7 +242,7 @@
       "Parameters": {
         "DocumentName": "AWS-RunPowerShellScript",
         "InstanceIds": [
-          "<QA_NODE_INSTANCE_ID>"
+          "${NodeInstanceId}"
         ],
         "Comment": "qa-session run",
         "TimeoutSeconds": 900,
@@ -278,7 +278,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ssm:getCommandInvocation",
       "Parameters": {
         "CommandId.$": "$.cmd.CommandId",
-        "InstanceId": "<QA_NODE_INSTANCE_ID>"
+        "InstanceId": "${NodeInstanceId}"
       },
       "ResultSelector": {
         "Status.$": "$.Status",
@@ -334,7 +334,7 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "qa-kb-ops",
+        "FunctionName": "${OpsFunctionName}",
         "Payload": {
           "action": "ingest_session",
           "game.$": "$.game",
@@ -389,7 +389,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ec2:stopInstances",
       "Parameters": {
         "InstanceIds": [
-          "<QA_NODE_INSTANCE_ID>"
+          "${NodeInstanceId}"
         ]
       },
       "ResultPath": null,
@@ -424,7 +424,7 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "qa-kb-ops",
+        "FunctionName": "${OpsFunctionName}",
         "Payload": {
           "action": "curate_session",
           "game.$": "$.game",
@@ -466,7 +466,7 @@
       "Resource": "arn:aws:states:::aws-sdk:ec2:stopInstances",
       "Parameters": {
         "InstanceIds": [
-          "<QA_NODE_INSTANCE_ID>"
+          "${NodeInstanceId}"
         ]
       },
       "ResultPath": null,

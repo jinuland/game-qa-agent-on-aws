@@ -69,13 +69,14 @@ console/     Chat console: local server (server.py) and UI (static/)
 lambda/      Tools (tools.py), console backend (ops.py), inputs and KB build (sources.py), chat (cma.py),
              game session (play.py), execution model list (models.py), search and graph updates (index.py),
              tool definitions (tool_schema.json)
-node/        Session runner on the Windows node (session_runner.py) and the session procedure (session.ps1)
+node/        Session runner on the Windows node (session_runner.py), the session procedure (session.ps1),
+             and helper files that live on the node (helpers/)
 executor/    Execution agent that sees the screen and operates it: Claude computer use version (qa_agent.py)
              and a model-neutral version (qa_agent_converse.py)
 agent/       Scenario agent on AgentCore Runtime (main.py), a one-shot generation variant kept for comparison
 sfn/         State machine definition of the QA session
 seed/        Script that builds initial registry data from example tests
-deploy/      Script that builds the deployment bundle
+deploy/      Deployment template (template.yaml, AWS CloudFormation) and the script that builds the bundle (build.sh)
 demo/        Demo inputs (example design documents and a note)
 docs/        Architecture notes, diagrams, and demo media
 ```
@@ -84,13 +85,14 @@ Code comments, prompts, and the console UI are written in Korean.
 
 ## Setup
 
-There is no deployment template (IaC) yet. The prototype's resources were created one by one through APIs. The list follows. Names are the defaults in the code. The table notes which ones can be changed with environment variables.
+`deploy/template.yaml` (AWS CloudFormation) creates the resources in the table below. The prototype's resources were created one by one through APIs, and the template is a transcription of those settings. Names match the prototype, and the code uses these names. The Claude Managed Agents agent `qa-chat` and the software inside the node are outside the template. Steps 4 and 5 of [Deploy](#deploy) cover them.
 
 ### Requirements
 
 - An AWS account with access to Claude Opus 5.5 and Claude Sonnet 5.5 on Amazon Bedrock (and any execution model you want to use)
 - Access to Claude Managed Agents for Amazon Bedrock (preview)
 - A PC for the console: Python 3.10 or later with `boto3` and `urllib3`. DCV also needs the AWS CLI and the Session Manager plugin
+- For deployment: the AWS CLI, `zip`, and Python 3
 
 ### Resources
 
@@ -103,29 +105,83 @@ There is no deployment template (IaC) yet. The prototype's resources were create
 | AWS Lambda | `qa-kb-tools` (tools.handler), `qa-kb-ops` (ops.handler, 900 s), `qa-kb-index` (index.handler, registry Streams), `qa-kb-deploy` (deploy.handler) | One code bundle (`lambda/`). Environment variables below |
 | Amazon Bedrock AgentCore Gateway | MCP, IAM auth | Target is Lambda `qa-kb-tools`. Tool definitions are in `lambda/tool_schema.json` |
 | Claude Managed Agents | Agent `qa-chat` | Created and updated by the `chat_agent` action of `qa-kb-ops`. Session role `qa-cma-session` |
-| AWS Step Functions | `qa-session` | `sfn/qa-session.asl.json`. Replace `<QA_NODE_INSTANCE_ID>` with the node's instance ID |
+| AWS Step Functions | `qa-session` | `sfn/qa-session.asl.json`. The template fills in `${NodeInstanceId}` and `${OpsFunctionName}` |
 | Amazon EC2 | Windows Server, g4dn.xlarge | See "QA node" below |
 
-Lambda environment variables: `EVIDENCE_BUCKET`, `OS_ENDPOINT`, `QUEUE_URL`, `SFN_ARN`, `GATEWAY_ID` (required), and optionally `REGISTRY_TABLE`, `GRAPH_TABLE`, `CHAT_MODEL`, `EXTRACT_MODEL`, `CMA_SESSION_ROLE`, `TOPIC_ARN`, `RUNTIME_ARN`.
+Lambda environment variables (set by the template): `EVIDENCE_BUCKET`, `OS_ENDPOINT`, `QUEUE_URL`, `SFN_ARN`, `GATEWAY_ID` (required), and optionally `REGISTRY_TABLE`, `GRAPH_TABLE`, `CHAT_MODEL`, `EXTRACT_MODEL`, `CMA_SESSION_ROLE`, `TOPIC_ARN`, `RUNTIME_ARN`.
 
 ### QA node
 
-- A Windows instance with the NVIDIA GPU driver. No inbound rules in the security group. Access through Systems Manager only
-- Automatic sign-in as the local user `qaagent` (the game must run in an interactive desktop session for screen capture and input to work)
-- Python 3.12 with `boto3`, `anthropic`, `pillow`, `pyautogui`, and the game installed
-- The files of `node/` and `executor/` in `C:\qa-test\agent\`. At session start, `sync.ps1` on the node pulls them from `agent/` in the bucket
-- Instance role: read and write on the bucket, receive and delete on the queue, Bedrock model invocation, and `s3:GetObject` on `arn:aws:s3:::dcv-license.<region>/*` for the DCV license
+The template creates the instance, its role, and a security group with no inbound rules. Install the software inside through Systems Manager (Run Command or Session Manager). The prototype node is set up like this.
+
+- NVIDIA gaming driver (the one AWS distributes in the `nvidia-gaming` bucket. The instance role includes read access)
+- Automatic sign-in as the local administrator `qaagent`. The game must run in an interactive desktop session for screen capture and input to work. The password is not stored in the registry in plain text (a tool such as Sysinternals Autologon stores it as an LSA secret)
+- Python 3.12 installed for all users (`C:\Program Files\Python312`) with `boto3`, `anthropic`, `pillow`, `pyautogui`, and the game
+- Folders `C:\qa-test\agent`, `C:\qa-test\runs`, `C:\qa-test\state`
 - Amazon DCV server: `msiexec /i nice-dcv-server-x64-Release.msi AUTOMATIC_SESSION_OWNER=qaagent /quiet /norestart`. Set `enable-client-resize` to 0, because a resolution change shifts the agent's coordinates
 
-Four helper files that live only on the node are not in this repository (see [limits](#not-done-and-limits)).
+The four helper files are in `node/helpers/`. The state machine and `node/session.ps1` call them.
+
+| File | Location on the node | What it does |
+|---|---|---|
+| `sync.ps1` | `C:\qa-test\sync.ps1` | Pulls `agent/` from the bucket into `C:\qa-test\agent` at session start |
+| `task.ps1` | `C:\qa-test\task.ps1` | Starts a program in the signed-in desktop session (registers a scheduled task and runs it right away) |
+| `runner.py` | `C:\qa-test\agent\runner.py` | Redirects the runner's output and errors to a log file |
+| `setres-task.ps1` | Run once | Registers the scheduled task `qa-setres`, which sets the resolution to 1600x900 |
+
+`deploy/build.sh` puts the three PowerShell files under `deploy/node/` in the bucket and `runner.py` under `agent/`. Run the following once on the node to put them in place (after `qaagent` exists and is signed in automatically).
+
+```powershell
+New-Item -ItemType Directory -Force C:\qa-test\agent, C:\qa-test\runs, C:\qa-test\state | Out-Null
+Read-S3Object -BucketName qa-windows-gpu-test-<account>-apne2 -KeyPrefix deploy/node -Folder C:\qa-test -Region ap-northeast-2 | Out-Null
+& C:\qa-test\sync.ps1 -Mode down
+& C:\qa-test\setres-task.ps1
+```
 
 ### Deploy
+
+The Region is ap-northeast-2 (some values are fixed in the code). Lambda and the Gateway can be created only after the Lambda code and the tool definitions are in the bucket, so the stack is deployed in two passes.
+
+1. Create the base: bucket, tables, queue, search domain, roles, and the QA node. The Amazon OpenSearch Service domain makes this take about 20 minutes. The node is created running, so stop it if you are not going to install software right away.
+
+```bash
+aws ssm get-parameter --name /aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base --query Parameter.Value --output text
+```
+
+```bash
+aws cloudformation deploy --stack-name qa-agent --template-file deploy/template.yaml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides NodeAmiId=<AMI ID from above> NodeVpcId=<VPC ID> NodeSubnetId=<subnet ID>
+```
+
+2. Build the code and upload it to the bucket. `build/stage/` has the same layout as the bucket.
 
 ```bash
 bash deploy/build.sh
 ```
 
-This creates `build/bundle.zip`. Upload it to `deploy/bundle.zip` in the bucket and invoke Lambda `qa-kb-deploy` with `{"action": "unpack"}`. Lambda code, node code, and the state machine definition are put in place. Then update the code of the four Lambda functions from `deploy/lambda.zip`. (The AgentCore Runtime bundle of `agent/` is built only when its dependency packages are in `build/agent`. The chat console does not need it.)
+```bash
+aws s3 sync build/stage s3://qa-windows-gpu-test-<account>-apne2/
+```
+
+3. Update the same stack with `DeployApp=true`. This creates the four Lambda functions, the registry Streams mapping, the AgentCore Gateway and its target, and the state machine. Other parameters keep their previous values.
+
+```bash
+aws cloudformation deploy --stack-name qa-agent --template-file deploy/template.yaml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides DeployApp=true
+```
+
+4. Create the search index and the chat agent. Invoke `qa-kb-ops` once with `{"action": "os_setup"}` and then once with `{"action": "chat_agent"}`. To load the example data, also invoke it with `{"action": "seed", "s3_key": "deploy/seed.json"}`.
+
+```bash
+aws lambda invoke --function-name qa-kb-ops --cli-binary-format raw-in-base64-out --payload '{"action": "os_setup"}' /dev/stdout
+```
+
+5. Prepare the node ([QA node](#qa-node)).
+6. Start the console ([Run the console](#run-the-console)). Set `QA_NODE_INSTANCE` to the stack output `NodeInstanceId`.
+
+After a code change you do not need to redeploy the stack. Upload `build/bundle.zip` from `bash deploy/build.sh` to `deploy/bundle.zip` in the bucket and invoke Lambda `qa-kb-deploy` with `{"action": "unpack"}`. Each file is put in place. Then update the code of the four Lambda functions from `deploy/lambda.zip` (`aws lambda update-function-code`). The node picks up its code when `sync.ps1` runs at the start of the next session. If you changed the state machine definition, apply it separately with `aws stepfunctions update-state-machine`.
+
+The template parameter `DeployScenarioAgent=true` also creates the AgentCore Runtime agent of `agent/`. It needs `agentcore/qa_scenario_agent/agent.zip` in the bucket, which is built only when the dependency packages are in `build/agent`. The chat console does not need it.
+
+**How far the template was checked (2026-12-16).** A test stack with `-t` appended to the names (`NameSuffix=-t`, a t3.medium node without a GPU) was created next to the prototype in the same account. Pass 1 took 19 minutes, pass 2 took 3 minutes, and `DeployScenarioAgent=true` took 5 minutes. All finished without errors. Through that stack's `qa-kb-ops`, `os_setup` (search pipeline and index), `seed` (25 items registered, 18 documents appeared in the search index through registry Streams), and a knowledge search returned results. The Gateway and its target were READY, the state machine ran from starting the node to stopping it, and the Runtime was READY. Not checked: the test node had no game or runner installed, so no game operation ran. `chat_agent` (Claude Managed Agents) and the console were not tried against the test stack. Deploying without a suffix into a fresh account was not tried. The test stack was deleted afterward.
 
 ## Run the console
 
@@ -175,8 +231,9 @@ DCV shares the same desktop session the agent uses. Avoid sending instructions t
 
 ## Not done and limits
 
-- **No deployment template.** Create the resources from the list above.
-- **Helper files that exist only on the node**: `C:\qa-test\sync.ps1` (pulls `agent/` from the bucket to the node), `C:\qa-test\task.ps1` (a scheduled-task helper that starts a program in the signed-in desktop session), `C:\qa-test\agent\runner.py` (a launcher that redirects output to a log file), and the scheduled task `qa-setres` that sets the resolution to 1600x900. The state machine and `node/session.ps1` call them, so a new node needs files with the same roles.
+- **The deployment template was checked with a test stack only**, to the extent described at the end of [Deploy](#deploy). The software inside the node (driver, Python, game, automatic sign-in, DCV) is not in the template and is installed by hand.
+- **Resource names and the Region are fixed in the code.** The bucket and queue names and the Region (ap-northeast-2) are written in `node/session_runner.py` and `node/helpers/sync.ps1`, so one account holds one copy. The template's `NameSuffix` is for trying the template only. The node-side code does not match a stack with a suffix.
+- **The helper files in `node/helpers/` were each run once on the prototype node** (pull, upload, log runner, resolution task, start in the desktop session). `sync.ps1` was changed when it was added to the repository so that it reads the bucket name and Region from the instance information. A full QA session was not rerun with this version.
 - **DCV was confirmed with one person on the browser client only.** Several people connecting together, the native client, and what happens when a person and the agent send input at the same moment were not checked. Everyone signs in with the node's single Windows account, so there is no per-person permission.
 - **The console is a local server.** For several users, replace it with a web front end behind your sign-in (for example Amazon API Gateway and AWS Lambda).
 - **One node.** One game and one session at a time. The instance ID is written into the state machine definition.

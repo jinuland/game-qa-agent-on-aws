@@ -68,25 +68,27 @@
 console/     대화 콘솔. 로컬 서버(server.py)와 화면(static/)
 lambda/      도구(tools.py), 콘솔 뒷단(ops.py), 입력과 KB 빌드(sources.py), 대화(cma.py),
              게임 세션(play.py), 실행 모델 목록(models.py), 검색과 그래프 갱신(index.py), 도구 정의(tool_schema.json)
-node/        Windows 노드에서 도는 세션 실행기(session_runner.py)와 세션 절차(session.ps1)
+node/        Windows 노드에서 도는 세션 실행기(session_runner.py)와 세션 절차(session.ps1),
+             노드에 두는 보조 파일(helpers/)
 executor/    화면을 보고 조작하는 실행 에이전트. Claude computer use 판(qa_agent.py)과 모델 공통 판(qa_agent_converse.py)
 agent/       AgentCore Runtime에서 도는 시나리오 에이전트(main.py). 한 번에 생성하는 방식의 비교용
 sfn/         QA 세션 상태 머신 정의
 seed/        예시 테스트에서 초기 등록부 데이터를 만드는 스크립트
-deploy/      배포 묶음을 만드는 스크립트
+deploy/      배포 템플릿(template.yaml, AWS CloudFormation)과 배포 묶음을 만드는 스크립트(build.sh)
 demo/        시연용 입력(기획서 예시, 설명 글)
 docs/        아키텍처 설명, 그림, 시연 화면
 ```
 
 ## 설치
 
-배포 템플릿(IaC)은 아직 없습니다. 시제품의 리소스는 API로 하나씩 만들었고, 아래가 그 목록입니다. 이름은 코드의 기본값이며 환경 변수로 바꿀 수 있는 것은 표에 적었습니다.
+`deploy/template.yaml`(AWS CloudFormation)이 아래 표의 리소스를 만듭니다. 시제품의 리소스는 API로 하나씩 만들었고, 템플릿은 그 설정을 옮겨 적은 것입니다. 이름은 시제품과 같으며 코드가 이 이름을 씁니다. Claude Managed Agents의 에이전트 `qa-chat`과 노드 안의 소프트웨어 설치는 템플릿 밖이라 [배포](#배포)의 4번과 5번에서 따로 합니다.
 
 ### 필요한 것
 
 - Amazon Bedrock에서 Claude Opus 5.5, Claude Sonnet 5.5(및 쓰려는 실행 모델)를 쓸 수 있는 AWS 계정
 - Claude Managed Agents for Amazon Bedrock(프리뷰) 사용 권한
 - 콘솔을 띄울 PC: Python 3.10 이상과 `boto3`, `urllib3`. DCV를 쓰려면 AWS CLI와 Session Manager 플러그인
+- 배포할 때: AWS CLI, `zip`, Python 3
 
 ### 리소스
 
@@ -99,29 +101,83 @@ docs/        아키텍처 설명, 그림, 시연 화면
 | AWS Lambda | `qa-kb-tools`(tools.handler), `qa-kb-ops`(ops.handler, 900초), `qa-kb-index`(index.handler, 등록부 Streams), `qa-kb-deploy`(deploy.handler) | 같은 코드 묶음(`lambda/`). 환경 변수는 아래 |
 | Amazon Bedrock AgentCore Gateway | MCP, IAM 인증 | 대상은 Lambda `qa-kb-tools`, 도구 정의는 `lambda/tool_schema.json` |
 | Claude Managed Agents | 에이전트 `qa-chat` | `qa-kb-ops`의 `chat_agent` 액션이 만들고 갱신. 세션 역할 `qa-cma-session` |
-| AWS Step Functions | `qa-session` | `sfn/qa-session.asl.json`. `<QA_NODE_INSTANCE_ID>`를 노드의 인스턴스 id로 바꿈 |
+| AWS Step Functions | `qa-session` | `sfn/qa-session.asl.json`. `${NodeInstanceId}`와 `${OpsFunctionName}` 자리는 템플릿이 채움 |
 | Amazon EC2 | Windows Server, g4dn.xlarge | 아래 "QA 노드" 참고 |
 
-Lambda 환경 변수: `EVIDENCE_BUCKET`, `OS_ENDPOINT`, `QUEUE_URL`, `SFN_ARN`, `GATEWAY_ID`(필수), 그리고 필요하면 `REGISTRY_TABLE`, `GRAPH_TABLE`, `CHAT_MODEL`, `EXTRACT_MODEL`, `CMA_SESSION_ROLE`, `TOPIC_ARN`, `RUNTIME_ARN`.
+Lambda 환경 변수(템플릿이 넣어 줍니다): `EVIDENCE_BUCKET`, `OS_ENDPOINT`, `QUEUE_URL`, `SFN_ARN`, `GATEWAY_ID`(필수), 그리고 필요하면 `REGISTRY_TABLE`, `GRAPH_TABLE`, `CHAT_MODEL`, `EXTRACT_MODEL`, `CMA_SESSION_ROLE`, `TOPIC_ARN`, `RUNTIME_ARN`.
 
 ### QA 노드
 
-- NVIDIA GPU 드라이버가 깔린 Windows 인스턴스. 보안 그룹 인바운드 규칙 없음, Systems Manager로만 접근
-- 로컬 사용자 `qaagent`로 자동 로그인(게임이 사람의 화면 세션에서 떠야 화면 캡처와 입력이 됩니다)
-- Python 3.12와 `boto3`, `anthropic`, `pillow`, `pyautogui`, 그리고 게임 설치
-- `C:\qa-test\agent\`에 `node/`와 `executor/`의 파일. 세션이 시작할 때 노드의 `sync.ps1`이 버킷의 `agent/`에서 받아 옵니다
-- 인스턴스 역할: S3 버킷 읽기와 쓰기, SQS 받기와 지우기, Bedrock 모델 호출, DCV 라이선스용 `s3:GetObject`(`arn:aws:s3:::dcv-license.<리전>/*`)
+템플릿은 인스턴스, 인스턴스 역할, 인바운드 규칙이 없는 보안 그룹까지 만듭니다. 그 안의 소프트웨어는 Systems Manager(Run Command나 Session Manager)로 들어가 설치합니다. 시제품 노드는 이렇게 되어 있습니다.
+
+- NVIDIA 게이밍 드라이버(AWS가 `nvidia-gaming` 버킷으로 배포하는 것. 인스턴스 역할에 읽기 권한이 들어 있습니다)
+- 로컬 관리자 `qaagent`로 자동 로그인. 게임이 사람의 화면 세션에서 떠야 화면 캡처와 입력이 됩니다. 비밀번호는 레지스트리에 평문으로 두지 않습니다(Sysinternals Autologon 같은 도구가 LSA 비밀로 저장합니다)
+- 모든 사용자용으로 설치한 Python 3.12(`C:\Program Files\Python312`)와 `boto3`, `anthropic`, `pillow`, `pyautogui`, 그리고 게임
+- 폴더 `C:\qa-test\agent`, `C:\qa-test\runs`, `C:\qa-test\state`
 - Amazon DCV 서버: `msiexec /i nice-dcv-server-x64-Release.msi AUTOMATIC_SESSION_OWNER=qaagent /quiet /norestart`. 해상도가 바뀌면 에이전트의 좌표가 어긋나므로 `enable-client-resize`를 0으로 둡니다
 
-노드 안에만 두고 쓴 보조 파일 네 가지는 이 저장소에 없습니다([한계](#하지-않은-것과-한계) 참고).
+보조 파일 네 가지는 `node/helpers/`에 있습니다. 상태 머신과 `node/session.ps1`이 이것들을 부릅니다.
+
+| 파일 | 노드에서의 위치 | 하는 일 |
+|---|---|---|
+| `sync.ps1` | `C:\qa-test\sync.ps1` | 세션을 시작할 때 버킷의 `agent/`를 `C:\qa-test\agent`로 받아 옵니다 |
+| `task.ps1` | `C:\qa-test\task.ps1` | 로그인된 화면 세션에서 프로그램을 띄웁니다(예약 작업을 등록하고 바로 실행) |
+| `runner.py` | `C:\qa-test\agent\runner.py` | 실행기의 출력과 오류를 로그 파일로 돌립니다 |
+| `setres-task.ps1` | 한 번 실행 | 해상도를 1600x900으로 맞추는 예약 작업 `qa-setres`를 등록합니다 |
+
+`deploy/build.sh`가 앞의 세 PowerShell 파일을 버킷의 `deploy/node/`에, `runner.py`를 `agent/`에 놓습니다. 노드에서 아래를 한 번 실행하면 제자리에 놓입니다(`qaagent`가 만들어지고 자동 로그인된 뒤에 실행).
+
+```powershell
+New-Item -ItemType Directory -Force C:\qa-test\agent, C:\qa-test\runs, C:\qa-test\state | Out-Null
+Read-S3Object -BucketName qa-windows-gpu-test-<계정>-apne2 -KeyPrefix deploy/node -Folder C:\qa-test -Region ap-northeast-2 | Out-Null
+& C:\qa-test\sync.ps1 -Mode down
+& C:\qa-test\setres-task.ps1
+```
 
 ### 배포
+
+리전은 ap-northeast-2 기준입니다(코드에 고정된 값이 있습니다). Lambda 코드와 도구 정의가 버킷에 있어야 Lambda와 Gateway를 만들 수 있어서, 스택을 두 번에 나눠 올립니다.
+
+1. 기반을 만듭니다. 버킷, 테이블, 큐, 검색 도메인, 역할, QA 노드가 생깁니다. Amazon OpenSearch Service 도메인 때문에 20분쯤 걸리고, 노드는 켜진 채로 만들어지니 설치를 바로 하지 않을 거면 중지해 두세요.
+
+```bash
+aws ssm get-parameter --name /aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base --query Parameter.Value --output text
+```
+
+```bash
+aws cloudformation deploy --stack-name qa-agent --template-file deploy/template.yaml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides NodeAmiId=<위에서 받은 AMI id> NodeVpcId=<VPC id> NodeSubnetId=<서브넷 id>
+```
+
+2. 코드를 묶어 버킷에 올립니다. `build/stage/`가 버킷에 놓일 모양 그대로입니다.
 
 ```bash
 bash deploy/build.sh
 ```
 
-`build/bundle.zip`이 만들어집니다. 이것을 버킷의 `deploy/bundle.zip`으로 올리고 Lambda `qa-kb-deploy`를 `{"action": "unpack"}`으로 부르면 Lambda 코드, 노드 코드, 상태 머신 정의가 제자리에 놓입니다. 그다음 네 Lambda의 코드를 `deploy/lambda.zip`으로 갱신합니다. (`agent/`의 AgentCore Runtime 묶음은 `build/agent`에 의존 패키지를 넣어 두었을 때만 만들어집니다. 대화 콘솔에는 필요하지 않습니다.)
+```bash
+aws s3 sync build/stage s3://qa-windows-gpu-test-<계정>-apne2/
+```
+
+3. 같은 스택을 `DeployApp=true`로 업데이트합니다. Lambda 네 개, 등록부 Streams 연결, AgentCore Gateway와 대상, 상태 머신이 생깁니다. 다른 파라미터는 앞의 값을 그대로 씁니다.
+
+```bash
+aws cloudformation deploy --stack-name qa-agent --template-file deploy/template.yaml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides DeployApp=true
+```
+
+4. 검색 인덱스와 대화 에이전트를 만듭니다. `qa-kb-ops`를 `{"action": "os_setup"}`으로, 이어서 `{"action": "chat_agent"}`로 한 번씩 부릅니다. 예시 데이터를 넣으려면 `{"action": "seed", "s3_key": "deploy/seed.json"}`도 부릅니다.
+
+```bash
+aws lambda invoke --function-name qa-kb-ops --cli-binary-format raw-in-base64-out --payload '{"action": "os_setup"}' /dev/stdout
+```
+
+5. 노드를 준비합니다([QA 노드](#qa-노드)).
+6. 콘솔을 띄웁니다([콘솔 실행](#콘솔-실행)). `QA_NODE_INSTANCE`에는 스택 출력의 `NodeInstanceId`를 넣습니다.
+
+코드를 고친 뒤에는 스택을 다시 올릴 필요가 없습니다. `bash deploy/build.sh`로 만든 `build/bundle.zip`을 버킷의 `deploy/bundle.zip`으로 올리고 Lambda `qa-kb-deploy`를 `{"action": "unpack"}`으로 부르면 각 파일이 제자리에 놓입니다. 그다음 네 Lambda의 코드를 `deploy/lambda.zip`으로 갱신합니다(`aws lambda update-function-code`). 노드 코드는 다음 세션이 시작할 때 `sync.ps1`이 받아 갑니다. 상태 머신 정의를 고쳤다면 `aws stepfunctions update-state-machine`으로 따로 반영합니다.
+
+템플릿 파라미터 `DeployScenarioAgent=true`는 `agent/`의 AgentCore Runtime 에이전트까지 만듭니다. `build/agent`에 의존 패키지를 넣고 빌드해 `agentcore/qa_scenario_agent/agent.zip`이 버킷에 있어야 합니다. 대화 콘솔에는 필요하지 않습니다.
+
+**템플릿을 어디까지 확인했나 (2026-12-16).** 이름 뒤에 `-t`를 붙인 시험 스택(`NameSuffix=-t`, 노드는 GPU 없이 t3.medium)을 시제품이 있는 계정에 따로 만들어 보았습니다. 1단계 19분, 2단계 3분, `DeployScenarioAgent=true` 5분이 걸렸고 모두 오류 없이 끝났습니다. 그 스택의 `qa-kb-ops`로 `os_setup`(검색 파이프라인과 인덱스 생성), `seed`(25건 등록, 등록부 Streams를 거쳐 검색 인덱스에 문서 18건이 생김), 지식 검색을 불러 결과를 받았습니다. Gateway와 대상이 READY인 것, 상태 머신이 노드 켜기부터 중지까지 끝나는 것, Runtime이 READY인 것도 보았습니다. 확인하지 않은 것: 시험 노드에는 게임과 실행기를 설치하지 않아 게임 조작은 돌지 않았고, `chat_agent`(Claude Managed Agents)와 콘솔 연결도 시험 스택에서는 해 보지 않았습니다. 접미사 없이 새 계정에 올리는 것도 해 보지 않았습니다. 시험 스택은 확인 뒤 지웠습니다.
 
 ## 콘솔 실행
 
@@ -171,8 +227,9 @@ DCV는 에이전트가 쓰는 것과 같은 화면 세션을 공유합니다. �
 
 ## 하지 않은 것과 한계
 
-- **배포 템플릿이 없습니다.** 리소스는 위 목록대로 직접 만들어야 합니다.
-- **노드 안에만 있는 보조 파일**: `C:\qa-test\sync.ps1`(버킷의 `agent/`를 노드로 받아 오는 스크립트), `C:\qa-test\task.ps1`(로그인된 화면 세션에서 프로그램을 띄우는 예약 작업 도우미), `C:\qa-test\agent\runner.py`(출력을 로그 파일로 돌리는 실행 도우미), 해상도를 1600x900으로 맞추는 예약 작업 `qa-setres`. 상태 머신과 `node/session.ps1`이 이것들을 부르므로, 새 노드를 만들 때는 같은 역할의 파일을 만들어 두어야 합니다.
+- **배포 템플릿은 시험 스택으로만 확인했습니다.** [배포](#배포) 끝에 적은 범위까지입니다. 노드 안의 설치(드라이버, Python, 게임, 자동 로그인, DCV)는 템플릿에 없어 손으로 합니다.
+- **리소스 이름과 리전이 코드에 고정되어 있습니다.** 버킷과 큐 이름, 리전(ap-northeast-2)이 `node/session_runner.py`와 `node/helpers/sync.ps1`에 적혀 있어 한 계정에 한 벌만 올릴 수 있습니다. 템플릿의 `NameSuffix`는 템플릿을 시험할 때만 쓰는 값이고, 접미사를 붙인 스택에서는 노드 쪽 코드가 맞지 않습니다.
+- **`node/helpers/`의 보조 파일은 시제품 노드에서 한 번씩 돌려 확인했습니다**(받아 오기, 올리기, 로그 실행기, 해상도 작업, 화면 세션에서 실행). `sync.ps1`은 저장소에 넣으면서 버킷 이름과 리전을 인스턴스 정보에서 읽도록 고친 판입니다. 이 판으로 QA 세션 전체를 다시 돌려 보지는 않았습니다.
 - **DCV는 한 사람이 브라우저 클라이언트로 붙는 것만 확인했습니다.** 여러 사람이 함께 붙는 것, 네이티브 클라이언트, 사람과 에이전트가 같은 순간에 입력을 넣을 때의 동작은 확인하지 않았습니다. 접속은 노드의 Windows 계정 하나를 함께 쓰는 방식이라 사람별 권한 구분이 없습니다.
 - **콘솔은 로컬 서버입니다.** 여러 사람이 쓰려면 사내 로그인이 붙은 웹 앞단(예: Amazon API Gateway와 AWS Lambda)으로 바꿔야 합니다.
 - **노드가 한 대입니다.** 한 번에 게임 하나, 세션 하나만 돕니다. 인스턴스 id가 상태 머신 정의에 들어 있습니다.

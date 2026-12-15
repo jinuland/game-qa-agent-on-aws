@@ -1,0 +1,821 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Game QA agent on AWS (prototype). Storage, search, knowledge tools, the session workflow
+  and the Windows QA node. Deploy twice - first with DeployApp=false, then upload the build
+  output to the bucket and update the stack with DeployApp=true. See README.
+
+# 두 번에 나눠 배포한다.
+#   1) DeployApp=false : 버킷, 테이블, 큐, 검색 도메인, 역할, QA 노드(EC2)
+#   2) bash deploy/build.sh 로 만든 build/stage/ 를 버킷에 올린 뒤 DeployApp=true 로 스택을 업데이트
+#      : Lambda 네 개, 등록부 Streams 연결, AgentCore Gateway와 대상, Step Functions 상태 머신
+# Lambda 코드와 도구 정의, 상태 머신 정의가 버킷에 있어야 2)의 리소스를 만들 수 있기 때문이다.
+# 리소스 이름은 시제품과 같다. 코드가 이 이름을 쓰므로(node/session_runner.py, node/helpers/sync.ps1,
+# lambda/cma.py 등) 이름을 바꾸려면 코드도 함께 고쳐야 한다. 리전은 ap-northeast-2 기준이다.
+
+Parameters:
+  DeployApp:
+    Type: String
+    AllowedValues: ["false", "true"]
+    Default: "false"
+    Description: Set to true after the build output (build/stage) has been uploaded to the bucket.
+  DeployScenarioAgent:
+    Type: String
+    AllowedValues: ["false", "true"]
+    Default: "false"
+    Description: Optional AgentCore Runtime agent. Needs agentcore/qa_scenario_agent/agent.zip in the bucket. Not needed for the chat console.
+  NodeAmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Windows Server AMI for the QA node. The prototype used Windows_Server-2022-English-Full-Base.
+  NodeInstanceType:
+    Type: String
+    Default: g4dn.xlarge
+    Description: GPU instance type of the QA node.
+  NodeVpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC of the QA node.
+  NodeSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet of the QA node. The node needs outbound internet access (a public IP is assigned, no inbound rule is opened).
+  NodeVolumeGiB:
+    Type: Number
+    Default: 150
+    MinValue: 60
+    Description: Root volume size of the QA node in GiB.
+  SearchInstanceType:
+    Type: String
+    Default: t3.small.search
+    Description: Instance type of the OpenSearch Service domain (single node).
+  NameSuffix:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(-[a-z0-9]{1,6})?$"
+    Description: Leave empty. The code in this repository expects the names without a suffix. Only for trying the template next to an existing copy (for example -t).
+
+Conditions:
+  App: !Equals [!Ref DeployApp, "true"]
+  ScenarioAgent: !And [!Condition App, !Equals [!Ref DeployScenarioAgent, "true"]]
+
+Resources:
+  # ---------- 저장 ----------
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      # 이름 규칙은 node/session_runner.py와 node/helpers/sync.ps1에 적혀 있다.
+      BucketName: !Sub qa-windows-gpu-test-${AWS::AccountId}-apne2${NameSuffix}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  RegistryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub qa-registry${NameSuffix}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+
+  GraphTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub qa-graph${NameSuffix}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: rpk, AttributeType: S}
+        - {AttributeName: rsk, AttributeType: S}
+        - {AttributeName: game, AttributeType: S}
+        - {AttributeName: edge, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: reverse
+          KeySchema:
+            - {AttributeName: rpk, KeyType: HASH}
+            - {AttributeName: rsk, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+        - IndexName: by-game
+          KeySchema:
+            - {AttributeName: game, KeyType: HASH}
+            - {AttributeName: edge, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub qa-jobs${NameSuffix}.fifo
+      FifoQueue: true
+      VisibilityTimeout: 1800
+      MessageRetentionPeriod: 86400
+      SqsManagedSseEnabled: true
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub qa-session-alerts${NameSuffix}
+
+  SearchDomain:
+    Type: AWS::OpenSearchService::Domain
+    Properties:
+      DomainName: !Sub qa-knowledge${NameSuffix}
+      EngineVersion: OpenSearch_2.19
+      ClusterConfig:
+        InstanceType: !Ref SearchInstanceType
+        InstanceCount: 1
+        DedicatedMasterEnabled: false
+        ZoneAwarenessEnabled: false
+      EBSOptions:
+        EBSEnabled: true
+        VolumeType: gp3
+        VolumeSize: 10
+      EncryptionAtRestOptions:
+        Enabled: true
+      NodeToNodeEncryptionOptions:
+        Enabled: true
+      DomainEndpointOptions:
+        EnforceHTTPS: true
+        TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07
+      # Lambda 역할만 부를 수 있다(SigV4).
+      AccessPolicies:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !GetAtt LambdaRole.Arn
+            Action: es:ESHttp*
+            Resource: !Sub arn:${AWS::Partition}:es:${AWS::Region}:${AWS::AccountId}:domain/qa-knowledge${NameSuffix}/*
+
+  # ---------- 역할 ----------
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub qa-kb-lambda${NameSuffix}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: qa-prototype
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/qa-kb-*
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/qa-kb-*:*
+              - Sid: Registry
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:BatchGetItem
+                Resource:
+                  - !GetAtt RegistryTable.Arn
+                  - !GetAtt GraphTable.Arn
+                  - !Sub ${GraphTable.Arn}/index/*
+              - Sid: RegistryStream
+                Effect: Allow
+                Action: [dynamodb:GetRecords, dynamodb:GetShardIterator, dynamodb:DescribeStream]
+                Resource: !Sub ${RegistryTable.Arn}/stream/*
+              - Sid: ListStreams
+                Effect: Allow
+                Action: dynamodb:ListStreams
+                Resource: "*"
+              - Sid: Search
+                Effect: Allow
+                Action: [es:ESHttpGet, es:ESHttpPost, es:ESHttpPut, es:ESHttpDelete, es:ESHttpHead]
+                Resource: !Sub arn:${AWS::Partition}:es:${AWS::Region}:${AWS::AccountId}:domain/qa-knowledge${NameSuffix}/*
+              - Sid: Embedding
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0
+              - Sid: Evidence
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource:
+                  - !GetAtt Bucket.Arn
+                  - !Sub ${Bucket.Arn}/*
+              - Sid: DeployUnpack
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub ${Bucket.Arn}/agent/*
+                  - !Sub ${Bucket.Arn}/deploy/*
+                  - !Sub ${Bucket.Arn}/agentcore/*
+              - Sid: Jobs
+                Effect: Allow
+                Action: [sqs:SendMessage, sqs:GetQueueAttributes, sqs:GetQueueUrl]
+                Resource: !GetAtt JobsQueue.Arn
+              - Sid: Session
+                Effect: Allow
+                Action: [states:StartExecution, states:ListExecutions, states:SendTaskSuccess, states:SendTaskFailure]
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:qa-session${NameSuffix}
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+              - Sid: Agent
+                Effect: Allow
+                Action: bedrock-agentcore:InvokeAgentRuntime
+                Resource: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/qa_scenario_agent*
+        - PolicyName: qa-flow
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 입력 문서에서 지식을 뽑는 모델(lambda/sources.py의 EXTRACT_MODEL 기본값)
+              - Sid: ExtractModel
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-sonnet-5-5
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-sonnet-5-5*
+              - Sid: SourceOriginals
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${Bucket.Arn}/sources/*
+              # 오래 걸리는 빌드는 qa-kb-ops가 자신을 비동기로 다시 부른다.
+              - Sid: StartBuild
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:qa-kb-ops${NameSuffix}
+        # Claude Managed Agents for Amazon Bedrock(프리뷰)을 부르는 권한
+        - PolicyName: qa-cma-caller
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ManagedAgentsInProject
+                Effect: Allow
+                Action: "bedrock:*Anthropic*"
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*
+              - Sid: NoToolRunnerConnection
+                Effect: Deny
+                Action: bedrock:CreateAnthropicSessionConnection
+                Resource: "*"
+              - Sid: AgentUsesModelAndGateway
+                Effect: Allow
+                Action: [bedrock:CreateAnthropicAgent, bedrock:UpdateAnthropicAgent]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*.anthropic.*
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/qa-knowledge-tools${NameSuffix}-*
+              - Sid: SessionUsesModelAndGateway
+                Effect: Allow
+                Action: [bedrock:CreateAnthropicSession, bedrock:UpdateAnthropicSession]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*.anthropic.*
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/qa-knowledge-tools${NameSuffix}-*
+              - Sid: PassSessionRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CmaSessionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: bedrock.amazonaws.com
+                  ArnLike:
+                    iam:AssociatedResourceArn:
+                      - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-agent/*
+                      - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-session/*
+
+  # 대화 세션이 모델과 Gateway를 부를 때 쓰는 역할
+  CmaSessionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub qa-cma-session${NameSuffix}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CmaForThisAccountsSessions
+            Effect: Allow
+            Principal: {Service: bedrock.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-session/*
+      Policies:
+        - PolicyName: cma-session
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CallTheModel
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*.anthropic.*
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.*
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*
+              - Sid: CallQaGateway
+                Effect: Allow
+                Action: bedrock-agentcore:InvokeGateway
+                Resource: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/qa-knowledge-tools${NameSuffix}-*
+
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub qa-kb-gateway${NameSuffix}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*
+      Policies:
+        - PolicyName: qa-prototype
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeTools
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:qa-kb-tools${NameSuffix}
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:qa-kb-tools${NameSuffix}:*
+              - Sid: ToolSchema
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${Bucket.Arn}/deploy/tool_schema.json
+
+  SessionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub qa-session-sfn${NameSuffix}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: qa-prototype
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 이 노드 한 대만 켜고 끌 수 있다.
+              - Sid: Node
+                Effect: Allow
+                Action: [ec2:StartInstances, ec2:StopInstances]
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Node}
+              - Sid: Describe
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceStatus
+                  - ssm:DescribeInstanceInformation
+                  - ssm:GetCommandInvocation
+                  - ssm:ListCommandInvocations
+                Resource: "*"
+              - Sid: RunCommand
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Node}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunPowerShellScript
+              - Sid: Ops
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:qa-kb-ops${NameSuffix}
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:qa-kb-ops${NameSuffix}:*
+              - Sid: Alerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+
+  # ---------- QA 노드 ----------
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub qa-windows-gpu-test${NameSuffix}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: qa-agent
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeClaude
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-*
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-*
+              # 실행 모델 비교에 쓴 다른 모델. 쓰지 않으면 지워도 된다.
+              - Sid: InvokeOtherModels
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.openai.gpt-*
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.xai.grok-*
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.amazon.nova-*
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/apac.amazon.nova-*
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/openai.gpt-*
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/xai.grok-*
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/amazon.nova-*
+              # NVIDIA 게이밍 드라이버를 받는 AWS의 공개 버킷
+              - Sid: NvidiaGamingDriver
+                Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::nvidia-gaming
+                  - !Sub arn:${AWS::Partition}:s3:::nvidia-gaming/*
+              - Sid: ResultsBucket
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket]
+                Resource:
+                  - !GetAtt Bucket.Arn
+                  - !Sub ${Bucket.Arn}/*
+        - PolicyName: qa-session-node
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Jobs
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:GetQueueUrl
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt JobsQueue.Arn
+        # EC2에서 Amazon DCV 서버가 라이선스를 확인할 때 읽는 버킷
+        - PolicyName: qa-dcv-license
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::dcv-license.${AWS::Region}/*
+
+  NodeProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub qa-windows-gpu-test${NameSuffix}
+      Roles: [!Ref NodeRole]
+
+  # 인바운드 규칙이 없다. 접근은 Systems Manager로만 한다(DCV도 포트 포워딩으로 붙는다).
+  NodeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub qa-windows-gpu-test${NameSuffix}
+      GroupDescription: QA node. No inbound rules, access through Systems Manager only.
+      VpcId: !Ref NodeVpcId
+
+  Node:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref NodeAmiId
+      InstanceType: !Ref NodeInstanceType
+      IamInstanceProfile: !Ref NodeProfile
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: !Ref NodeVolumeGiB
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref NodeSubnetId
+          GroupSet: [!Ref NodeSecurityGroup]
+          AssociatePublicIpAddress: true
+      Tags:
+        - {Key: Name, Value: !Sub "qa-windows-gpu-test${NameSuffix}"}
+
+  # ---------- 2단계: 코드가 버킷에 올라간 뒤 ----------
+  ToolsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: App
+    Properties:
+      LogGroupName: !Sub /aws/lambda/qa-kb-tools${NameSuffix}
+      RetentionInDays: 30
+  OpsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: App
+    Properties:
+      LogGroupName: !Sub /aws/lambda/qa-kb-ops${NameSuffix}
+      RetentionInDays: 30
+  IndexLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: App
+    Properties:
+      LogGroupName: !Sub /aws/lambda/qa-kb-index${NameSuffix}
+      RetentionInDays: 30
+  DeployLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: App
+    Properties:
+      LogGroupName: !Sub /aws/lambda/qa-kb-deploy${NameSuffix}
+      RetentionInDays: 30
+
+  # Gateway가 부르는 지식 도구
+  ToolsFunction:
+    Type: AWS::Lambda::Function
+    Condition: App
+    DependsOn: ToolsLogGroup
+    Properties:
+      FunctionName: !Sub qa-kb-tools${NameSuffix}
+      Handler: tools.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 60
+      Role: !GetAtt LambdaRole.Arn
+      Code: {S3Bucket: !Ref Bucket, S3Key: deploy/lambda.zip}
+      Environment:
+        Variables:
+          EVIDENCE_BUCKET: !Ref Bucket
+          OS_ENDPOINT: !GetAtt SearchDomain.DomainEndpoint
+          QUEUE_URL: !Ref JobsQueue
+          SFN_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:qa-session${NameSuffix}
+          GATEWAY_ID: !GetAtt Gateway.GatewayIdentifier
+          REGISTRY_TABLE: !Ref RegistryTable
+          GRAPH_TABLE: !Ref GraphTable
+          TOPIC_ARN: !Ref AlertsTopic
+          CMA_SESSION_ROLE: !Ref CmaSessionRole
+          RUNTIME_ARN: !If [ScenarioAgent, !GetAtt ScenarioRuntime.AgentRuntimeArn, ""]
+
+  # 콘솔과 상태 머신이 부르는 운영 함수(대화, 빌드, 세션)
+  OpsFunction:
+    Type: AWS::Lambda::Function
+    Condition: App
+    DependsOn: OpsLogGroup
+    Properties:
+      FunctionName: !Sub qa-kb-ops${NameSuffix}
+      Handler: ops.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 900
+      Role: !GetAtt LambdaRole.Arn
+      Code: {S3Bucket: !Ref Bucket, S3Key: deploy/lambda.zip}
+      Environment:
+        Variables:
+          EVIDENCE_BUCKET: !Ref Bucket
+          OS_ENDPOINT: !GetAtt SearchDomain.DomainEndpoint
+          QUEUE_URL: !Ref JobsQueue
+          SFN_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:qa-session${NameSuffix}
+          GATEWAY_ID: !GetAtt Gateway.GatewayIdentifier
+          REGISTRY_TABLE: !Ref RegistryTable
+          GRAPH_TABLE: !Ref GraphTable
+          TOPIC_ARN: !Ref AlertsTopic
+          CMA_SESSION_ROLE: !Ref CmaSessionRole
+          RUNTIME_ARN: !If [ScenarioAgent, !GetAtt ScenarioRuntime.AgentRuntimeArn, ""]
+
+  # 등록부가 바뀌면 검색 인덱스와 그래프를 맞춘다
+  IndexFunction:
+    Type: AWS::Lambda::Function
+    Condition: App
+    DependsOn: IndexLogGroup
+    Properties:
+      FunctionName: !Sub qa-kb-index${NameSuffix}
+      Handler: index.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 120
+      Role: !GetAtt LambdaRole.Arn
+      Code: {S3Bucket: !Ref Bucket, S3Key: deploy/lambda.zip}
+      Environment:
+        Variables:
+          EVIDENCE_BUCKET: !Ref Bucket
+          OS_ENDPOINT: !GetAtt SearchDomain.DomainEndpoint
+          QUEUE_URL: !Ref JobsQueue
+          SFN_ARN: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:qa-session${NameSuffix}
+          GATEWAY_ID: !GetAtt Gateway.GatewayIdentifier
+          REGISTRY_TABLE: !Ref RegistryTable
+          GRAPH_TABLE: !Ref GraphTable
+          TOPIC_ARN: !Ref AlertsTopic
+          CMA_SESSION_ROLE: !Ref CmaSessionRole
+          RUNTIME_ARN: !If [ScenarioAgent, !GetAtt ScenarioRuntime.AgentRuntimeArn, ""]
+
+  IndexStream:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: App
+    Properties:
+      EventSourceArn: !GetAtt RegistryTable.StreamArn
+      FunctionName: !Ref IndexFunction
+      StartingPosition: TRIM_HORIZON
+      BatchSize: 10
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+
+  # 배포 묶음(deploy/bundle.zip)을 버킷 안에서 푼다
+  DeployFunction:
+    Type: AWS::Lambda::Function
+    Condition: App
+    DependsOn: DeployLogGroup
+    Properties:
+      FunctionName: !Sub qa-kb-deploy${NameSuffix}
+      Handler: deploy.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 120
+      Role: !GetAtt LambdaRole.Arn
+      Code: {S3Bucket: !Ref Bucket, S3Key: deploy/lambda.zip}
+      Environment:
+        Variables:
+          EVIDENCE_BUCKET: !Ref Bucket
+
+  # 지식 도구를 MCP로 내놓는 관문. IAM(SigV4)으로 인증한다.
+  Gateway:
+    Type: AWS::BedrockAgentCore::Gateway
+    Condition: App
+    Properties:
+      Name: !Sub qa-knowledge-tools${NameSuffix}
+      Description: QA knowledge tools (search, graph, drafts, play sessions, evidence)
+      AuthorizerType: AWS_IAM
+      ProtocolType: MCP
+      RoleArn: !GetAtt GatewayRole.Arn
+
+  GatewayTarget:
+    Type: AWS::BedrockAgentCore::GatewayTarget
+    Condition: App
+    Properties:
+      GatewayIdentifier: !GetAtt Gateway.GatewayIdentifier
+      Name: kb
+      CredentialProviderConfigurations:
+        - CredentialProviderType: GATEWAY_IAM_ROLE
+      TargetConfiguration:
+        Mcp:
+          Lambda:
+            LambdaArn: !GetAtt ToolsFunction.Arn
+            ToolSchema:
+              S3:
+                Uri: !Sub s3://${Bucket}/deploy/tool_schema.json
+                BucketOwnerAccountId: !Ref AWS::AccountId
+
+  # 노드를 켜고, 준비하고, 사람이 볼 시간을 두고, 큐를 비우고, 끄는 세션 흐름
+  SessionStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Condition: App
+    DependsOn: OpsFunction
+    Properties:
+      StateMachineName: !Sub qa-session${NameSuffix}
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt SessionRole.Arn
+      DefinitionS3Location:
+        Bucket: !Ref Bucket
+        Key: deploy/qa-session.asl.json
+      DefinitionSubstitutions:
+        NodeInstanceId: !Ref Node
+        OpsFunctionName: !Sub qa-kb-ops${NameSuffix}
+
+  # ---------- 선택: AgentCore Runtime의 시나리오 생성 에이전트 ----------
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Condition: ScenarioAgent
+    Properties:
+      RoleName: !Sub qa-kb-agent${NameSuffix}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*
+      Policies:
+        - PolicyName: qa-prototype
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Claude
+                Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.anthropic.claude-*
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/anthropic.claude-*
+              - Sid: Gateway
+                Effect: Allow
+                Action: bedrock-agentcore:InvokeGateway
+                Resource: !GetAtt Gateway.GatewayArn
+              - Sid: Code
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${Bucket.Arn}/agentcore/*
+              - Sid: LogGroups
+                Effect: Allow
+                Action: [logs:DescribeLogStreams, logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*
+              - Sid: DescribeLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+              - Sid: Tracing
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: "*"
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: bedrock-agentcore
+              - Sid: WorkloadToken
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/qa_scenario_agent*
+
+  ScenarioRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Condition: ScenarioAgent
+    Properties:
+      # Runtime 이름에는 하이픈을 쓸 수 없다.
+      AgentRuntimeName: !Join ["_", !Split ["-", !Sub "qa_scenario_agent${NameSuffix}"]]
+      RoleArn: !GetAtt RuntimeRole.Arn
+      AgentRuntimeArtifact:
+        CodeConfiguration:
+          Code:
+            S3:
+              Bucket: !Ref Bucket
+              Prefix: agentcore/qa_scenario_agent/agent.zip
+          Runtime: PYTHON_3_13
+          EntryPoint: [main.py]
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      ProtocolConfiguration: HTTP
+      EnvironmentVariables:
+        GATEWAY_URL: !GetAtt Gateway.GatewayUrl
+        MODEL_ID: global.anthropic.claude-opus-5-5
+        EFFORT: medium
+        QA_REGION: !Ref AWS::Region
+      LifecycleConfiguration:
+        IdleRuntimeSessionTimeout: 300
+        MaxLifetime: 3600
+
+Outputs:
+  BucketName:
+    Description: Upload build/stage here (aws s3 sync build/stage s3://<bucket>/).
+    Value: !Ref Bucket
+  NodeInstanceId:
+    Description: QA node. Use as QA_NODE_INSTANCE for the console.
+    Value: !Ref Node
+  SearchEndpoint:
+    Value: !GetAtt SearchDomain.DomainEndpoint
+  OpsFunctionName:
+    Condition: App
+    Description: Use as QA_OPS_FUNCTION for the console.
+    Value: !Ref OpsFunction
+  GatewayId:
+    Condition: App
+    Value: !GetAtt Gateway.GatewayIdentifier
+  GatewayUrl:
+    Condition: App
+    Value: !GetAtt Gateway.GatewayUrl
+  SessionStateMachineArn:
+    Condition: App
+    Value: !Ref SessionStateMachine
+  ScenarioRuntimeArn:
+    Condition: ScenarioAgent
+    Value: !GetAtt ScenarioRuntime.AgentRuntimeArn
